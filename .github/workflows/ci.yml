@@ -1,11 +1,14 @@
 name: CI
 
-# Runs on every PR into develop/main and after every merge (push) into them.
+# Runs on every PR into develop/main, after every merge (push) into them, and weekly:
+# new advisories are published against packages we already use, without any code change.
 on:
   push:
     branches: [develop, main]
   pull_request:
     branches: [develop, main]
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC, on the default branch
   workflow_dispatch:
 
 # A newer push to the same branch or PR cancels the older run.
@@ -62,8 +65,10 @@ jobs:
         run: |
           # Install WITHOUT running scripts: this is where a malicious package acts.
           npm ci --ignore-scripts --no-audit --no-fund
-          npm audit signatures                        # tampered package / not from the registry
-          npm audit --omit=dev --audit-level=critical # critical advisories, including malware
+          npm audit signatures         # tampered package / not from the registry
+          # High or critical advisories (including malware) in ALL dependencies. Dev dependencies
+          # count: they run on developer machines and on this runner, next to the code and tokens.
+          npm audit --audit-level=high
 
           # Every dependency with pre/post/install scripts must be allowlisted.
           allow=.github/security/allowed-install-scripts.txt
