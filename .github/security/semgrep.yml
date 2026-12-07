@@ -1,0 +1,59 @@
+# Copy to .github/security/semgrep.yml in the repository.
+# One-off false positive: a `// nosemgrep: <rule-id>` comment on the line, with the reason.
+rules:
+  # ── Logs with sensitive data ─────────────────────────────────────────────────
+  - id: log-sensitive-data
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Log with possibly sensitive data ($X). Log only identifiers
+      (userId, requestId), never credentials, tokens, personal documents or whole payloads.
+    patterns:
+      - pattern: $LOGGER.$M(..., $X, ...)
+      - pattern-not: $LOGGER.$M("...")
+      - metavariable-regex:
+          metavariable: $LOGGER
+          regex: ^(console|logger|log|this\.logger|req\.log|fastify\.log)$
+      - metavariable-regex:
+          metavariable: $M
+          regex: ^(log|info|warn|error|debug|trace|fatal)$
+      - metavariable-regex:
+          metavariable: $X
+          regex: (?i)^(?!["']).*(password|passwd|senha|secret|token|api_?key|authorization|cookie|credential|private_?key|\bcpf\b|\bcnpj\b|card_?number|cvv|req\.(body|headers)|process\.env\b)
+
+  # ── Dynamic code execution ───────────────────────────────────────────────────
+  - id: dynamic-code-execution
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Execution of code built at runtime — the classic obfuscated payload pattern.
+    pattern-either:
+      - patterns:
+          - pattern: eval($X)
+          - pattern-not: eval("...")
+      - pattern: new Function(...)
+      - pattern: require("vm").$F(...)
+
+  - id: exec-decoded-payload
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command built from decoded content (base64/hex).
+    patterns:
+      - pattern-either:
+          - pattern: $CP.$EXEC(<... Buffer.from(...) ...>, ...)
+          - pattern: $CP.$EXEC(<... atob(...) ...>, ...)
+      - metavariable-regex:
+          metavariable: $EXEC
+          regex: ^(exec|execSync|execFile|execFileSync|spawn|spawnSync)$
+
+  # ── Remote download and execution ────────────────────────────────────────────
+  - id: pipe-remote-to-shell
+    languages: [generic]
+    severity: ERROR
+    message: Script downloaded and executed directly (curl|wget ... | sh). Pin the version and verify the checksum.
+    pattern-regex: (curl|wget)[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b
+    paths:
+      include:
+        - "package.json"
+        - "*.sh"
+        - "Dockerfile*"
+        - "Makefile"

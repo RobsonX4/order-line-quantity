@@ -1,0 +1,134 @@
+name: CI
+
+# Runs on every PR into develop/main and after every merge (push) into them.
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+# A newer push to the same branch or PR cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "20"
+
+jobs:
+  # ── Gate 1: security. Runs first, before any install that executes scripts. ──
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history: a secret removed in a later commit is still leaked
+
+      # 1. Secrets in the code and in the history
+      - name: Secret scan (gitleaks)
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz \
+            | tar -xz gitleaks
+          ./gitleaks git --redact --verbose --exit-code 1 .
+
+      # 2. Tracked environment and key files
+      - name: No env or key files tracked
+        run: |
+          leaked=$(git ls-files \
+            | grep -E '(^|/)\.env(\.[^/]+)?$|\.(pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519|ecdsa)$' \
+            | grep -vE '\.(example|sample|template)$' || true)
+          if [ -n "$leaked" ]; then
+            echo "::error::Sensitive files are tracked (remove them from git, add them to .gitignore and ROTATE the values):"
+            echo "$leaked"
+            exit 1
+          fi
+
+      # 3. Code rules: sensitive data in logs, eval/new Function, decoded exec, curl | sh
+      - name: Static rules (semgrep)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.95.0 \
+            semgrep scan --config .github/security/semgrep.yml --error --metrics=off
+
+      # 4. Dependency supply chain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Dependency supply chain
+        run: |
+          # Install WITHOUT running scripts: this is where a malicious package acts.
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit signatures                        # tampered package / not from the registry
+          npm audit --omit=dev --audit-level=critical # critical advisories, including malware
+
+          # Every dependency with pre/post/install scripts must be allowlisted.
+          allow=.github/security/allowed-install-scripts.txt
+          found=$(npm query ':attr(scripts, [preinstall]), :attr(scripts, [install]), :attr(scripts, [postinstall])' \
+            | jq -r '.[] | select(.location != "") | .name' | sort -u)
+          unexpected=$(comm -23 <(echo "$found" | grep -v '^$' || true) <(sort -u "$allow"))
+          if [ -n "$unexpected" ]; then
+            echo "::error::Dependencies with unapproved install scripts. Review each one's script and, if legitimate, add it to $allow:"
+            echo "$unexpected"
+            exit 1
+          fi
+
+  # ── Gate 2: types, tests and the exercise check. Only runs if Security passed. ──
+  test:
+    name: Tests
+    needs: security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Tests (API, screen and e2e)
+        run: npm test
+
+      # `npm run check` always exits 0 and prints ✓/✗ per line, so fail on any ✗.
+      - name: Exercise check
+        run: |
+          npm run check | tee check-output.txt
+          if grep -q '✗' check-output.txt; then
+            echo "::error::npm run check reported a failing item (✗)."
+            exit 1
+          fi
+
+  # ── After a merge into develop, open the develop → main PR (develop only). ──
+  open-pr:
+    name: Open PR → main
+    needs: test
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create PR if none is open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          existing=$(gh pr list --base main --head develop --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing is already open"
+            exit 0
+          fi
+          gh pr create --base main --head develop \
+            --title "chore: merge develop into main" \
+            --body "Automatic PR after a merge into develop. Review and merge to release."
